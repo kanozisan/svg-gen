@@ -22,12 +22,12 @@ const optimizers = {
   bezier: new EvolutionaryBezierOptimizer(),
   auto_trace: new AutoTraceOptimizer(),
   iterative_trace: new IterativeTraceOptimizer(),
-  delaunay: new DelaunayTriangulationOptimizer(),
-  voronoi: new VoronoiBezierOptimizer()
+  voronoi: new VoronoiBezierOptimizer(),
+  delaunay: new DelaunayTriangulationOptimizer()
 }
 
 function App() {
-  const [algorithm, setAlgorithm] = useState<'polygon' | 'guided_polygon' | 'edge_guided_polygon' | 'grid' | 'quadtree' | 'bezier' | 'auto_trace' | 'iterative_trace' | 'delaunay' | 'voronoi'>('voronoi')
+  const [algorithm, setAlgorithm] = useState<'polygon' | 'guided_polygon' | 'edge_guided_polygon' | 'grid' | 'quadtree' | 'bezier' | 'auto_trace' | 'iterative_trace' | 'voronoi' | 'delaunay'>('delaunay')
   const [targetImage, setTargetImage] = useState<string | null>(null)
   const [targetImageData, setTargetImageData] = useState<{ data: ImageData, width: number, height: number } | null>(null)
   const [generatedSvg, setGeneratedSvg] = useState<string>('')
@@ -36,7 +36,7 @@ function App() {
 
   const [optimizerParams, setOptimizerParams] = useState<Record<string, any>>(() => {
     const params: Record<string, any> = {};
-    optimizers['voronoi'].getParamDefinitions().forEach(d => params[d.id] = d.defaultValue);
+    optimizers['delaunay'].getParamDefinitions().forEach(d => params[d.id] = d.defaultValue);
     return params;
   });
 
