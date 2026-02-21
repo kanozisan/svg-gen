@@ -8,9 +8,10 @@ export class AutoTraceOptimizer implements SvgOptimizer {
     private colorPalette: { r: number, g: number, b: number }[] = [];
     private currentPaletteIndex = 0;
     private savedPaths: { pathStr: string, area: number }[] = [];
+    private quantizedGrid: number[][] | null = null;
 
     // Scale down execution for speed (e.g., sample every 2 or 4 pixels for contours)
-    private readonly DOWNSCALE = 2;
+    private readonly DOWNSCALE = 1;
 
     async step(
         targetData: ImageData,
@@ -21,31 +22,38 @@ export class AutoTraceOptimizer implements SvgOptimizer {
     ): Promise<SvgOptimizerResult> {
 
         if (!this.targetData || this.targetWidth !== targetWidth) {
-            this.targetData = targetData;
+            const blurRadius = options.blurRadius !== undefined ? options.blurRadius : 2;
+            const processedData = blurRadius > 0 ? this.applyBlur(targetData.data, targetWidth, targetHeight, blurRadius) : targetData.data;
+
+            this.targetData = { data: processedData, width: targetWidth, height: targetHeight } as ImageData;
             this.targetWidth = targetWidth;
             this.targetHeight = targetHeight;
-            this.colorPalette = this.extractPalette(targetData.data, targetWidth, targetHeight, options.targetColors || 16);
+            // Use correct parameter id "numColors"
+            this.colorPalette = this.extractPalette(this.targetData.data, targetWidth, targetHeight, options.numColors || 64);
+            this.quantizedGrid = this.createQuantizedGrid();
             this.currentPaletteIndex = 0;
             this.savedPaths = [];
             return { svg: this.renderSvg(this.savedPaths), isFinished: false };
         }
 
-        if (this.currentPaletteIndex >= this.colorPalette.length) {
+        if (this.currentPaletteIndex >= this.colorPalette.length || !this.quantizedGrid) {
             return { svg: this.renderSvg(this.savedPaths), isFinished: true };
         }
 
         const color = this.colorPalette[this.currentPaletteIndex];
-        const binaryGrid = this.createBinaryGrid(color);
+        const binaryGrid = this.createBinaryGrid(this.currentPaletteIndex);
         const contours = this.extractContours(binaryGrid);
 
-        for (const contour of contours) {
-            // Only process if the raw contour is long enough
-            if (contour.length > 5) {
-                const simplified = this.simplifyContour(contour, 1.5); // Douglas-peucker loose equivalent
+        const simplifyEpsilon = options.simplificationTolerance !== undefined ? options.simplificationTolerance : 15;
+        const minArea = options.minArea !== undefined ? options.minArea : 5; // Default drop noise < 5px area
 
-                // Only save if it has enough points to form a visible polygon/curve, and isn't just a 2-point line
+        for (const contour of contours) {
+            // Processing nearly all contours to prevent missing details like text
+            if (contour.length > 2) {
+                const simplified = this.simplifyContour(contour, simplifyEpsilon);
+
+                // Only save if it has enough points to form a visible polygon/curve
                 if (simplified.length > 2) {
-                    // Check bounding box size to ignore sub-pixel noise
                     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
                     for (const p of simplified) {
                         if (p.x < minX) minX = p.x;
@@ -54,8 +62,9 @@ export class AutoTraceOptimizer implements SvgOptimizer {
                         if (p.y > maxY) maxY = p.y;
                     }
 
-                    if ((maxX - minX) > 2 || (maxY - minY) > 2) {
-                        const area = (maxX - minX) * (maxY - minY);
+                    // Drop shapes smaller than minArea to prevent SVG size explosion
+                    const area = (maxX - minX) * (maxY - minY);
+                    if (area >= minArea) {
                         this.savedPaths.push({
                             pathStr: this.pointsToSmoothSvgPath(simplified, color),
                             area: area
@@ -74,57 +83,107 @@ export class AutoTraceOptimizer implements SvgOptimizer {
     }
 
     private extractPalette(data: Uint8ClampedArray, _width: number, _height: number, maxColors: number): { r: number, g: number, b: number }[] {
-        const palette: { r: number, g: number, b: number }[] = [];
-        const step = 4 * 10; // sample pixels loosely
+        // Collect color frequencies across the entire image
+        const colorCounts = new Map<number, { r: number, g: number, b: number, count: number }>();
+        const step = 4 * 5; // Sample pixels to build frequency map
+
         for (let i = 0; i < data.length; i += step) {
-            const r = data[i], g = data[i + 1], b = data[i + 2];
-            // Only add if distinctive
+            const r = data[i], g = data[i + 1], b = data[i + 2], a = data[i + 3];
+            if (a < 128) continue; // Ignore transparent pixels
+
+            // Quantize to 5-bits per channel for grouping similar shades
+            const qr = r >> 3;
+            const qg = g >> 3;
+            const qb = b >> 3;
+            const key = (qr << 10) | (qg << 5) | qb;
+
+            const existing = colorCounts.get(key);
+            if (existing) {
+                existing.count++;
+            } else {
+                colorCounts.set(key, { r, g, b, count: 1 });
+            }
+        }
+
+        // Sort colors by frequency descending
+        const sortedColors = Array.from(colorCounts.values()).sort((a, b) => b.count - a.count);
+
+        const palette: { r: number, g: number, b: number }[] = [];
+
+        for (const c of sortedColors) {
             let isUnique = true;
             for (const p of palette) {
-                const dist = Math.abs(p.r - r) + Math.abs(p.g - g) + Math.abs(p.b - b);
+                const dist = Math.abs(p.r - c.r) + Math.abs(p.g - c.g) + Math.abs(p.b - c.b);
 
-                // Auto-trace can get extremely messy/broken if it extracts too many similar colors.
-                // We enforce a strict minimum distance so it doesn't extract 100 shades of the exact same color,
-                // which leads to overlapping z-fighting shapes in the final SVG.
-                // The minimum distance scales based on requested colors, but never goes below 20 to ensure shape separation.
-                const threshold = Math.max(20, 100 - (maxColors * 2));
+                // Enforce a minimum distance to prevent extracting nearly identical shades,
+                // scaling down so higher maxColors allows for closer shades.
+                const threshold = Math.max(15, 80 - (maxColors * 1.5));
 
                 if (dist < threshold) {
                     isUnique = false;
                     break;
                 }
             }
-            if (isUnique) palette.push({ r, g, b });
+            if (isUnique) palette.push({ r: c.r, g: c.g, b: c.b });
             if (palette.length >= maxColors) break;
         }
+
+        // Fallback if the image lacks colors
+        if (palette.length === 0) palette.push({ r: 0, g: 0, b: 0 });
+
         return palette;
     }
 
-    private createBinaryGrid(targetColor: { r: number, g: number, b: number }): boolean[][] {
-        const grid: boolean[][] = [];
+    private createQuantizedGrid(): number[][] {
+        const grid: number[][] = [];
         const w = Math.floor(this.targetWidth / this.DOWNSCALE);
         const h = Math.floor(this.targetHeight / this.DOWNSCALE);
         const data = this.targetData!.data;
         const trueWidth = this.targetWidth;
 
-        const threshold = Math.max(20, 100 - (this.colorPalette.length * 2));
-
         for (let y = 0; y < h; y++) {
-            const row: boolean[] = [];
+            const row: number[] = [];
             for (let x = 0; x < w; x++) {
                 const py = y * this.DOWNSCALE;
                 const px = x * this.DOWNSCALE;
                 const idx = (py * trueWidth + px) * 4;
                 const r = data[idx], g = data[idx + 1], b = data[idx + 2];
-                // Ignore fully transparent pixels
                 const a = data[idx + 3];
+
                 if (a < 128) {
-                    row.push(false);
+                    row.push(-1); // Transparent/Ignore
                     continue;
                 }
 
-                const dist = Math.abs(r - targetColor.r) + Math.abs(g - targetColor.g) + Math.abs(b - targetColor.b);
-                row.push(dist < threshold);
+                // Find closest palette index
+                let bestIdx = 0;
+                let minDist = Infinity;
+
+                for (let i = 0; i < this.colorPalette.length; i++) {
+                    const c = this.colorPalette[i];
+                    const dist = Math.abs(r - c.r) + Math.abs(g - c.g) + Math.abs(b - c.b);
+                    if (dist < minDist) {
+                        minDist = dist;
+                        bestIdx = i;
+                    }
+                }
+                row.push(bestIdx);
+            }
+            grid.push(row);
+        }
+        return grid;
+    }
+
+    private createBinaryGrid(colorIndex: number): boolean[][] {
+        const grid: boolean[][] = [];
+        const qGrid = this.quantizedGrid!;
+        const h = qGrid.length;
+        const w = h > 0 ? qGrid[0].length : 0;
+
+        for (let y = 0; y < h; y++) {
+            const row: boolean[] = [];
+            for (let x = 0; x < w; x++) {
+                row.push(qGrid[y][x] === colorIndex);
             }
             grid.push(row);
         }
@@ -139,20 +198,13 @@ export class AutoTraceOptimizer implements SvgOptimizer {
         const visited = new Set<string>();
         const contours: { x: number, y: number }[][] = [];
 
-        for (let y = 1; y < h - 1; y++) {
-            for (let x = 1; x < w - 1; x++) {
-                if (binaryGrid[y][x]) {
-                    // Is it a boundary?
-                    const isBoundary =
-                        x === 0 || x === w - 1 || y === 0 || y === h - 1 ||
-                        !binaryGrid[y - 1][x] || !binaryGrid[y + 1][x] ||
-                        !binaryGrid[y][x - 1] || !binaryGrid[y][x + 1];
-
-                    if (isBoundary && !visited.has(`${x},${y}`)) {
-                        const contour = this.traceContourWalk(binaryGrid, visited, x, y, w, h);
-                        if (contour.length > 0) {
-                            contours.push(contour);
-                        }
+        for (let y = 0; y < h; y++) {
+            for (let x = 0; x < w; x++) {
+                // Find an unvisited left-edge of a solid region
+                if (binaryGrid[y][x] && !visited.has(`${x},${y}`) && (x === 0 || !binaryGrid[y][x - 1])) {
+                    const contour = this.traceMooreContour(binaryGrid, visited, x, y, w, h);
+                    if (contour.length > 2) {
+                        contours.push(contour);
                     }
                 }
             }
@@ -160,45 +212,49 @@ export class AutoTraceOptimizer implements SvgOptimizer {
         return contours;
     }
 
-    private traceContourWalk(grid: boolean[][], visited: Set<string>, sx: number, sy: number, w: number, h: number): { x: number, y: number }[] {
+    private traceMooreContour(grid: boolean[][], visited: Set<string>, sx: number, sy: number, w: number, h: number): { x: number, y: number }[] {
         const contour: { x: number, y: number }[] = [];
         let cx = sx, cy = sy;
 
-        // 8-way neighbors clockwise
-        const dirs = [[0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1]];
+        // CW directions: W, NW, N, NE, E, SE, S, SW
+        const dirs = [
+            { dx: -1, dy: 0 },  // 0: W
+            { dx: -1, dy: -1 }, // 1: NW
+            { dx: 0, dy: -1 },  // 2: N
+            { dx: 1, dy: -1 },  // 3: NE
+            { dx: 1, dy: 0 },   // 4: E
+            { dx: 1, dy: 1 },   // 5: SE
+            { dx: 0, dy: 1 },   // 6: S
+            { dx: -1, dy: 1 }   // 7: SW
+        ];
 
-        // Safety break to prevent infinite loops in weird shapes
+        let backtrackDir = 0; // The known empty pixel is to the West
         let iterations = 0;
 
-        while (iterations < 10000) {
+        while (iterations < 50000) {
             contour.push({ x: cx * this.DOWNSCALE, y: cy * this.DOWNSCALE });
             visited.add(`${cx},${cy}`);
 
-            let moved = false;
-            for (const [dx, dy] of dirs) {
-                const nx = cx + dx, ny = cy + dy;
-                // Check bounds
-                if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
-                    // Check if it's part of the shape and not visited
-                    if (grid[ny][nx] && !visited.has(`${nx},${ny}`)) {
-                        // verify it's a boundary or a corner pixel
-                        const isBound =
-                            nx === 0 || nx === w - 1 || ny === 0 || ny === h - 1 || // edge of image
-                            !grid[ny - 1][nx] || !grid[ny + 1][nx] ||
-                            !grid[ny][nx - 1] || !grid[ny][nx + 1] ||
-                            !grid[ny - 1][nx - 1] || !grid[ny - 1][nx + 1] || // diagonal bounds help trace thin lines
-                            !grid[ny + 1][nx - 1] || !grid[ny + 1][nx + 1];
+            let foundNext = false;
+            let checkDir = (backtrackDir + 1) % 8;
 
-                        if (isBound) {
-                            cx = nx;
-                            cy = ny;
-                            moved = true;
-                            break;
-                        }
-                    }
+            for (let i = 0; i < 8; i++) {
+                const currDir = (checkDir + i) % 8;
+                const nx = cx + dirs[currDir].dx;
+                const ny = cy + dirs[currDir].dy;
+
+                if (nx >= 0 && nx < w && ny >= 0 && ny < h && grid[ny][nx]) {
+                    cx = nx;
+                    cy = ny;
+                    backtrackDir = (currDir + 4) % 8;
+                    foundNext = true;
+                    break;
                 }
             }
-            if (!moved) break;
+
+            if (!foundNext) break; // Isolated pixel
+            if (cx === sx && cy === sy) break; // Reached start
+
             iterations++;
         }
 
@@ -208,15 +264,18 @@ export class AutoTraceOptimizer implements SvgOptimizer {
     private simplifyContour(points: { x: number, y: number }[], epsilon: number): { x: number, y: number }[] {
         if (points.length <= 2) return points;
 
+        // Convert the "Curve Smoothness (Tolerance)" (0-50, default 15) to a much smaller practical epsilon
+        // A true epsilon of 15 pixels would destroy the image. We map 15 to 1.5 pixels.
+        const actualEpsilon = Math.max(0.1, epsilon * 0.1);
+
         // Simple distance-based point culling (crude DP)
         const simplified = [points[0]];
         for (let i = 1; i < points.length - 1; i++) {
             const p = points[i];
             const prev = simplified[simplified.length - 1];
 
-            // Allow larger jumps for simplification, capturing the essence of the line
             const dist = Math.sqrt(Math.pow(p.x - prev.x, 2) + Math.pow(p.y - prev.y, 2));
-            if (dist > epsilon) {
+            if (dist > actualEpsilon) {
                 simplified.push(p);
             }
         }
@@ -240,19 +299,81 @@ export class AutoTraceOptimizer implements SvgOptimizer {
             d += `Q ${p1.x},${p1.y} ${midX},${midY} `;
         }
         d += 'Z';
-        return `<path d="${d}" fill="rgb(${color.r},${color.g},${color.b})" fill-rule="evenodd" />`;
+
+        // Add a slight stroke of the same color to expand the shape slightly and cover up any small gaps 
+        // that arise from simplification paths not perfectly matching adjacent shapes
+        // We use shape-rendering="crispEdges" on the svg to reduce anti-aliasing artifacts if needed,
+        // but stroke works well.
+        return `<path d="${d}" fill="rgb(${color.r},${color.g},${color.b})" stroke="rgb(${color.r},${color.g},${color.b})" stroke-width="1.5" stroke-linejoin="round" />`;
+    }
+
+    private applyBlur(data: Uint8ClampedArray, width: number, height: number, radius: number): Uint8ClampedArray {
+        const blurred = new Uint8ClampedArray(data.length);
+
+        for (let y = 0; y < height; y++) {
+            for (let x = 0; x < width; x++) {
+                const idx = (y * width + x) * 4;
+
+                if (data[idx + 3] < 12) { // Allow slightly translucent pixels to just be ignored
+                    blurred[idx] = data[idx];
+                    blurred[idx + 1] = data[idx + 1];
+                    blurred[idx + 2] = data[idx + 2];
+                    blurred[idx + 3] = data[idx + 3];
+                    continue;
+                }
+
+                let r = 0, g = 0, b = 0, a = 0, count = 0;
+
+                for (let dy = -radius; dy <= radius; dy++) {
+                    const ny = y + dy;
+                    if (ny < 0 || ny >= height) continue;
+                    for (let dx = -radius; dx <= radius; dx++) {
+                        const nx = x + dx;
+                        if (nx < 0 || nx >= width) continue;
+
+                        const nIdx = (ny * width + nx) * 4;
+                        if (data[nIdx + 3] >= 12) {
+                            r += data[nIdx];
+                            g += data[nIdx + 1];
+                            b += data[nIdx + 2];
+                            a += data[nIdx + 3];
+                            count++;
+                        }
+                    }
+                }
+
+                if (count > 0) {
+                    blurred[idx] = r / count;
+                    blurred[idx + 1] = g / count;
+                    blurred[idx + 2] = b / count;
+                    blurred[idx + 3] = a / count;
+                } else {
+                    blurred[idx] = data[idx];
+                    blurred[idx + 1] = data[idx + 1];
+                    blurred[idx + 2] = data[idx + 2];
+                    blurred[idx + 3] = data[idx + 3];
+                }
+            }
+        }
+        return blurred;
     }
 
     private renderSvg(paths: { pathStr: string, area: number }[]): string {
         // Sort by area descending so largest shapes (backgrounds) are drawn first and sit behind details
-        const sortedPaths = [...paths].sort((a, b) => b.area - a.area).map(p => p.pathStr);
-        return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${this.targetWidth} ${this.targetHeight}">${sortedPaths.join('')}</svg>`;
+        const sortedPaths = [...paths].sort((a, b) => b.area - a.area);
+        console.log(`AutoTrace finished generating SVG with ${sortedPaths.length} paths.`);
+        if (sortedPaths.length > 0) {
+            console.log("Top 5 areas:", sortedPaths.slice(0, 5).map(p => Math.round(p.area)));
+        }
+        return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${this.targetWidth} ${this.targetHeight}">${sortedPaths.map(p => p.pathStr).join('')}</svg>`;
     }
 
     getParamDefinitions(): import('./SvgOptimizer').OptimizerParamDef[] {
         return [
             { id: 'numColors', label: 'Color Detail (Colors)', type: 'number', min: 2, max: 256, defaultValue: 64, description: 'Number of colors to use in the vectorization' },
-            { id: 'simplificationTolerance', label: 'Curve Smoothness (Tolerance)', type: 'range', min: 0, max: 50, defaultValue: 15, description: 'Higher values = smoother curves with less detail' }
+            { id: 'simplificationTolerance', label: 'Curve Smoothness (Tolerance)', type: 'range', min: 0, max: 50, defaultValue: 15, description: 'Higher values = smoother curves with less detail' },
+            { id: 'blurRadius', label: 'Pre-Blur (Despeckle)', type: 'range', min: 0, max: 10, defaultValue: 2, description: 'Blurs the image before tracing to remove noise and combine regions' },
+            { id: 'minArea', label: 'Noise Reduction (Min Area)', type: 'range', min: 0, max: 200, defaultValue: 2, description: 'Drops small isolated speckles (pixels) to clean up image' }
         ];
     }
 
@@ -260,12 +381,13 @@ export class AutoTraceOptimizer implements SvgOptimizer {
         return {
             name: "Auto-Trace (ワンショット・ベクター化)",
             shortDescription: "Adobe Illustratorの画像トレースのように、画像を解析してパスを自動生成します。",
-            detailDescription: "非常に強力なワンショットアルゴリズムです。画像上の近い色をグループ化し、その輪郭を抽出した後、ダグラス・ペッカーアルゴリズムを用いて滑らかなベジェ曲線へと最適化します。さらに、「奥にある大きな背景から、手前の微細なパーツへ」と自動的に描画順序（Zオーダー）をソートするため、プロフェッショナルなツールで作られたような高品質なロゴやイラスト用のSVGが瞬時に生成されます。"
+            detailDescription: "非常に強力なワンショットアルゴリズムです。画像全体から出現頻度に基づき最適なパレットを抽出・量子化し、事前ぼかし（Pre-Blur）でディザリングなどのノイズを低減します。領域のエッジはムーア近傍探索にて正確に捉えられ、カスタムの距離ベースアルゴリズムで滑らかに最適化されるとともに、微細なノイズ（Min Area）も除去されます。最後に「奥にある大きな背景から、手前の微細なパーツへ」と描画順序（Zオーダー）を自動ソートするため、高品質なイラスト用SVGが瞬時に生成されます。"
         };
     }
 
     reset() {
         this.targetData = null;
         this.savedPaths = [];
+        this.quantizedGrid = null;
     }
 }

@@ -136,33 +136,40 @@ const ControlPanel: React.FC<Props> = ({
 
             {/* Dynamic UI injected from the Optimizers */}
             {paramDefs.map(def => (
-                <div className="control-group" key={def.id}>
-                    <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }} title={def.description}>
-                        {def.label}
-                        {def.type === 'number' && (
-                            <input
-                                type="number"
-                                min={def.min}
-                                max={def.max}
-                                step={def.step || 1}
-                                value={optimizerParams[def.id] ?? def.defaultValue}
-                                onChange={(e) => setOptimizerParam(def.id, Number(e.target.value))}
-                                disabled={isRunning}
-                                style={{ width: '80px', padding: '0.2rem', background: 'var(--panel-bg)', color: 'white', border: '1px solid var(--panel-border)', borderRadius: '0.25rem' }}
-                            />
+                <div className="control-group" key={def.id} style={{ marginBottom: '1rem' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', marginBottom: '0.5rem' }}>
+                        <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontWeight: 500 }}>
+                            {def.label}
+                            {def.type === 'number' && (
+                                <input
+                                    type="number"
+                                    min={def.min}
+                                    max={def.max}
+                                    step={def.step || 1}
+                                    value={optimizerParams[def.id] ?? def.defaultValue}
+                                    onChange={(e) => setOptimizerParam(def.id, Number(e.target.value))}
+                                    disabled={isRunning}
+                                    style={{ width: '80px', padding: '0.2rem', background: 'var(--panel-bg)', color: 'white', border: '1px solid var(--panel-border)', borderRadius: '0.25rem' }}
+                                />
+                            )}
+                            {def.type === 'checkbox' && (
+                                <input
+                                    type="checkbox"
+                                    checked={!!optimizerParams[def.id]}
+                                    onChange={(e) => setOptimizerParam(def.id, e.target.checked)}
+                                    disabled={isRunning}
+                                />
+                            )}
+                            {def.type === 'range' && (
+                                <span>{optimizerParams[def.id] ?? def.defaultValue}</span>
+                            )}
+                        </label>
+                        {def.description && (
+                            <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', lineHeight: 1.3 }}>
+                                {def.description}
+                            </span>
                         )}
-                        {def.type === 'checkbox' && (
-                            <input
-                                type="checkbox"
-                                checked={!!optimizerParams[def.id]}
-                                onChange={(e) => setOptimizerParam(def.id, e.target.checked)}
-                                disabled={isRunning}
-                            />
-                        )}
-                        {def.type === 'range' && (
-                            <span>{optimizerParams[def.id] ?? def.defaultValue}</span>
-                        )}
-                    </label>
+                    </div>
                     {def.type === 'range' && (
                         <input
                             type="range"
@@ -172,7 +179,7 @@ const ControlPanel: React.FC<Props> = ({
                             value={optimizerParams[def.id] ?? def.defaultValue}
                             onChange={(e) => setOptimizerParam(def.id, Number(e.target.value))}
                             disabled={isRunning}
-                            title={def.description}
+                            style={{ width: '100%' }}
                         />
                     )}
                 </div>

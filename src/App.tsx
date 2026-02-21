@@ -190,6 +190,10 @@ function App() {
               <ControlPanel
                 algorithm={algorithm}
                 setAlgorithm={(alg: 'polygon' | 'guided_polygon' | 'edge_guided_polygon' | 'grid' | 'quadtree' | 'bezier' | 'auto_trace' | 'iterative_trace' | 'delaunay' | 'voronoi') => {
+                  if (!optimizers[alg]) {
+                    console.warn(`Invalid algorithm selected: ${alg}`);
+                    return;
+                  }
                   setAlgorithm(alg);
                   setGeneratedSvg('');
                   setIterations(0);
